@@ -101,7 +101,6 @@ Este proyecto se distribuye bajo la licencia **GNU General Public License v3.0 o
 
 **Alexander Casanova**, artista 3D y desarrollador creativo · Ingeniería Multimedia, Universidad Autónoma de Occidente (Cali, Colombia).
 
-- Portafolio: [alex0ln.github.io](https://alex0ln.github.io)
 - LinkedIn: [Harold Alexander Arce Casanova](https://www.linkedin.com/in/harold-alexander-arce-casanova-5689882a9)
 - Instagram: [@alexx._0l](https://www.instagram.com/alexx._0l/)
 
