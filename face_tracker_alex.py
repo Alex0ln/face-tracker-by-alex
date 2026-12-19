@@ -2,7 +2,7 @@
 bl_info = {
     "name": "Face Tracker by Alex",
     "author": "Alex",
-    "version": (4, 0, 0),
+    "version": (4, 1, 0),
     "blender": (4, 0, 0),
     "location": "Vista 3D > Barra lateral (N) > Face Tracker",
     "description": "Captura facial y corporal en tiempo real con la camara de tu PC o celular: "
@@ -15,6 +15,7 @@ bl_info = {
 import bpy
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 import ssl
+import errno
 import json
 import tempfile
 import math
@@ -56,6 +57,14 @@ _twist = {}
 _stats = {"t": 0.0, "c": 0, "fps": 0.0, "lat": 0.0, "applied": 0, "a0": 0, "afps": 0.0, "ms": 0.0,
           "ws": 0, "http": 0, "busy": 0.0, "last_end": 0.0, "last_apply": 0.0, "measuring": False}
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_MAX_MSG = 2 * 1024 * 1024        # tope de un mensaje WebSocket (un cuadro real pesa ~1 KB)
+_netlog = deque(maxlen=30)          # ultimos problemas de red (para diagnostico)
+_conns = set()                      # sockets abiertos: se cierran al detener el servidor
+_conns_lock = threading.Lock()
+
+
+def _net_log(msg):
+    _netlog.append("%s %s" % (time.strftime("%H:%M:%S"), msg))
 CMDS_OK = ("calibrate", "record", "mode_FACE", "mode_BODY", "mode_BOTH", "hands_0", "hands_1", "tpose")
 # Estabilidad: (factor de corte de los filtros, zona muerta de gestos). Menor factor = mas estable.
 STAB = {"LOW": (1.6, 0.0), "MED": (1.0, 0.02), "HIGH": (0.55, 0.04), "CINE": (0.3, 0.06)}
@@ -1300,6 +1309,29 @@ def status():
             "room": _room.get("status"), "busy": round(_stats["busy"] * 1000.0 + _stats["ms"], 1)}
 
 
+def publish_checked(vals, m, pose, vis, pn, hands, ts, img=None):
+    # Valores no finitos (NaN/Inf) nunca llegan a los huesos: se descarta solo la parte danada.
+    if not (isinstance(ts, float) and math.isfinite(ts)):
+        ts = time.perf_counter()
+    if vals:
+        vals = {k: v for k, v in vals.items() if math.isfinite(v)}
+    if m is not None and not _finite(m):
+        m = None
+        _bad_frame("matriz")
+    if pose is not None and not (_finite(pose) and _finite(vis or [])):
+        pose = vis = img = None
+        _bad_frame("pose")
+    if pn is not None and not _finite(pn):
+        pn = None
+    if img is not None and not _finite(img):
+        img = None
+    if hands:
+        hands = {k: v for k, v in hands.items() if _finite(v)} or None
+    if not (vals or m or pose or hands):
+        return None
+    publish(vals or None, m, pose, vis, pn, hands, ts, img)
+
+
 def publish(vals, m, pose, vis, pn, hands, ts, img=None):
     # Todo el cuadro se publica de una sola vez: Blender nunca mezcla datos de dos cuadros distintos.
     with _state["lock"]:
@@ -1308,25 +1340,43 @@ def publish(vals, m, pose, vis, pn, hands, ts, img=None):
               "seq": _state["count"], "img": img}
         _state["frame"] = fr
         _state["queue"].append(fr)
+    _stats["last_rx"] = time.time()
+
+
+def _finite(seq):
+    return seq is not None and all(math.isfinite(x) for x in seq)
+
+
+def _bad_frame(reason):
+    _stats["bad"] = _stats.get("bad", 0) + 1
+    _stats["bad_why"] = reason
 
 
 def parse_binary(data, names):
-    # [float64 ts][float32: version, flags, nb, gestos(nb), matriz16, pose99+vis33, pn3, nmanos, (lado, 63)*n]
-    if len(data) < 20:
-        return
+    # [float64 ts][float32: version, flags, nb, gestos(nb), matriz16, pose99+vis33, pn3, nmanos, (lado, 63)*n,
+    #  img68]. Un cuadro mal formado se descarta entero (nunca se aplica a medias ni corta la conexion).
+    if len(data) < 20 or (len(data) - 8) % 4:
+        return _bad_frame("tamano")
     ts = struct.unpack_from("<d", data, 0)[0]
     f = array("f")
-    f.frombytes(data[8:8 + ((len(data) - 8) // 4) * 4])
+    f.frombytes(data[8:])
     if sys.byteorder != "little":
         f.byteswap()
-    if int(f[0]) != 2:
-        return
+    if not (math.isfinite(f[0]) and math.isfinite(f[1]) and math.isfinite(f[2])) or int(f[0]) != 2:
+        return _bad_frame("cabecera")
     flags, nb = int(f[1]), int(f[2])
+    if flags < 0 or flags > 63 or nb < 0 or nb > 256:
+        return _bad_frame("cabecera")
+    n = len(f)
+    need = 3 + (nb if flags & 1 else 0) + (16 if flags & 2 else 0) + (132 if flags & 4 else 0) + \
+        (3 if flags & 8 else 0) + (68 if flags & 32 else 0)
+    if n < need:
+        return _bad_frame("corto")
     i = 3
     vals = None
     if flags & 1 and nb:
         if nb == len(names):
-            vals = dict(zip(names, f[i:i + nb]))
+            vals = {k: v for k, v in zip(names, f[i:i + nb]) if math.isfinite(v)}
         i += nb
     m = pose = vis = pn = None
     if flags & 2:
@@ -1341,25 +1391,40 @@ def parse_binary(data, names):
         i += 3
     hands = None
     if flags & 16:
-        nh = int(f[i])
+        nh = int(f[i]) if i < n and math.isfinite(f[i]) else -1
         i += 1
+        if nh < 0 or nh > 2 or n < i + 64 * nh + (68 if flags & 32 else 0):
+            return _bad_frame("manos")
         hands = {}
         for _ in range(nh):
             side = "L" if f[i] < 0.5 else "R"
-            hands[side] = list(f[i + 1:i + 64])
+            w = list(f[i + 1:i + 64])
+            if _finite(w):
+                hands[side] = w
             i += 64
     img = None
     if flags & 32:
         img = list(f[i:i + 68])   # ancho, alto del video + 33 puntos (x, y) normalizados
         i += 68
-    publish(vals, m, pose, vis, pn, hands or None, ts, img)
+    publish_checked(vals, m, pose, vis, pn, hands or None, ts, img)
 
 
 class QuietServer(ThreadingHTTPServer):
     daemon_threads = True
+    # En Windows, SO_REUSEADDR deja que DOS programas abran el mismo puerto sin error (y los cuadros
+    # llegan a cualquiera de los dos). Alli se pide el puerto en exclusiva.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
     def handle_error(self, request, client_address):
-        pass
+        _net_log("error de conexion: %s" % (sys.exc_info()[0].__name__ if sys.exc_info()[0] else "?"))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1367,11 +1432,20 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 30
 
     def setup(self):
+        with _conns_lock:
+            _conns.add(self.request)
         # El saludo TLS se hace aqui, en el hilo de cada conexion, y no en el hilo principal del servidor.
         if hasattr(self.request, "do_handshake"):
             self.request.settimeout(10)
             self.request.do_handshake()
         super().setup()
+
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            with _conns_lock:
+                _conns.discard(self.request)
 
     def log_message(self, *a):
         pass
@@ -1434,8 +1508,13 @@ class Handler(BaseHTTPRequestHandler):
                 ts = float(q.get("ts", "0"))
             except ValueError:
                 ts = 0.0
-            d = os.path.join(tempfile.gettempdir(), "face_tracker_audio")
-            os.makedirs(d, exist_ok=True)
+            if not math.isfinite(ts):
+                ts = 0.0
+            d = audio_tmp_dir()
+            if _dir_size(d) + n > AUDIO_TMP_MAX:
+                self.close_connection = True
+                self._send(507)          # sin espacio reservado para audio temporal
+                return
             fp = os.path.join(d, "voz_%d.%s" % (int(time.time() * 1000), ext))
             left = n
             with open(fp, "wb") as fh:
@@ -1446,20 +1525,24 @@ class Handler(BaseHTTPRequestHandler):
                     fh.write(chunk)
                     left -= len(chunk)
             if left == 0 and n > 0:
-                _state.setdefault("audio_q", []).append((fp, ts, time.time()))
+                with _state["lock"]:
+                    _state.setdefault("audio_q", []).append((fp, ts, time.time()))
                 self._send(200, b'{"ok":true}', "application/json")
             else:
+                _rm(fp)
                 self._send(400)
             return
         raw = self.rfile.read(n) if n else b""
         if path == "/range":
             try:
                 j = json.loads(raw)
-                _state["range_in"] = {str(k)[:40]: float(v) for k, v in j.get("max", {}).items()
-                                      if isinstance(v, (int, float))}
-                _state["cmds"].append("range")
-            except Exception:
-                pass
+                mx = j.get("max") if isinstance(j, dict) else None
+                if isinstance(mx, dict):
+                    _state["range_in"] = {str(k)[:40]: float(v) for k, v in mx.items()
+                                          if isinstance(v, (int, float)) and math.isfinite(v)}
+                    _state["cmds"].append("range")
+            except (ValueError, TypeError):
+                _bad_frame("json")
             self._send(200, b"{}", "application/json")
             return
         if path == "/hello":
@@ -1485,31 +1568,36 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self._send(400)
             return
-        m = d.get("_m")
-        pp, vv = d.get("_p"), d.get("_v")
-        pose = vis = None
-        if isinstance(pp, list) and len(pp) == 99:
-            pose = [float(x) for x in pp]
-            vis = [float(x) for x in vv] if isinstance(vv, list) and len(vv) == 33 else None
-        nn = d.get("_n")
-        hh = d.get("_h")
-        hands = {}
-        if isinstance(hh, list):
-            for item in hh:
-                try:
-                    if item["s"] in ("L", "R") and len(item["w"]) == 63:
-                        hands[item["s"]] = [float(x) for x in item["w"]]
-                except Exception:
-                    pass
-        ts = d.get("_ts")
-        ii = d.get("_i")
-        img = [float(x) for x in ii] if isinstance(ii, list) and len(ii) == 68 else None
-        publish(vals or None,
-                [float(x) for x in m] if isinstance(m, list) and len(m) == 16 else None,
-                pose, vis,
-                [float(x) for x in nn] if isinstance(nn, list) and len(nn) >= 3 else None,
-                hands or None,
-                float(ts) if isinstance(ts, (int, float)) else time.perf_counter(), img)
+        try:
+            m = d.get("_m")
+            pp, vv = d.get("_p"), d.get("_v")
+            pose = vis = None
+            if isinstance(pp, list) and len(pp) == 99:
+                pose = [float(x) for x in pp]
+                vis = [float(x) for x in vv] if isinstance(vv, list) and len(vv) == 33 else None
+            nn = d.get("_n")
+            hh = d.get("_h")
+            hands = {}
+            if isinstance(hh, list):
+                for item in hh:
+                    try:
+                        if item["s"] in ("L", "R") and len(item["w"]) == 63:
+                            hands[item["s"]] = [float(x) for x in item["w"]]
+                    except Exception:
+                        pass
+            ts = d.get("_ts")
+            ii = d.get("_i")
+            img = [float(x) for x in ii] if isinstance(ii, list) and len(ii) == 68 else None
+            publish_checked(vals or None,
+                    [float(x) for x in m] if isinstance(m, list) and len(m) == 16 else None,
+                    pose, vis,
+                    [float(x) for x in nn] if isinstance(nn, list) and len(nn) >= 3 else None,
+                    hands or None,
+                    float(ts) if isinstance(ts, (int, float)) else time.perf_counter(), img)
+        except (TypeError, ValueError, KeyError):
+            _bad_frame("json")
+            self._send(400)
+            return
         _stats["http"] = time.time()
         self._send(200, json.dumps(status()).encode(), "application/json")
 
@@ -1565,28 +1653,18 @@ class Handler(BaseHTTPRequestHandler):
                     cur = op
                 elif op == 0:
                     buf += data
+                    if len(buf) > WS_MAX_MSG:
+                        break            # mensaje fragmentado sin fin: se corta (protege la memoria)
                 else:
                     continue
                 if not fin:
                     continue
-                if cur == 2:
-                    parse_binary(bytes(buf), names)
-                    _stats["ws"] = time.time()
-                else:
-                    try:
-                        j = json.loads(buf.decode("utf-8"))
-                    except Exception:
-                        j = {}
-                    if j.get("t") == "names" and isinstance(j.get("names"), list):
-                        names[:] = [str(x) for x in j["names"]]
-                    elif j.get("t") == "range" and isinstance(j.get("max"), dict):
-                        _state["range_in"] = {str(k)[:40]: float(v) for k, v in j["max"].items()
-                                              if isinstance(v, (int, float))}
-                        _state["cmds"].append("range")
-                    elif j.get("t") == "hello":
-                        _info["device"] = "%s (perfil %s)" % (str(j.get("dev", ""))[:60], str(j.get("tier", ""))[:8])
-                    elif j.get("t") == "cmd" and j.get("c") in CMDS_OK:
-                        _state["cmds"].append(j["c"])
+                try:
+                    self._ws_message(cur, buf, names)
+                except Exception:
+                    # Un mensaje malo se descarta; la conexion (y la captura) siguen.
+                    _bad_frame("mensaje")
+                    _net_log("ws: " + traceback.format_exc().strip().splitlines()[-1])
                 # Estado de vuelta solo si cambio o cada 0.25 s (no hace falta uno por cuadro).
                 st = status()
                 now = time.time()
@@ -1594,8 +1672,32 @@ class Handler(BaseHTTPRequestHandler):
                 if key_ != last_st or now - last_push > 0.25:
                     self._ws_send(json.dumps(st).encode(), 1)
                     last_st, last_push = key_, now
-            except Exception:
+            except Exception as e:
+                _net_log("ws cerrado: %s" % type(e).__name__)
                 break
+
+    def _ws_message(self, cur, buf, names):
+        if cur == 2:
+            parse_binary(bytes(buf), names)
+            _stats["ws"] = time.time()
+            return
+        try:
+            j = json.loads(buf.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return _bad_frame("json")
+        if not isinstance(j, dict):
+            return _bad_frame("json")
+        t = j.get("t")
+        if t == "names" and isinstance(j.get("names"), list):
+            names[:] = [str(x)[:64] for x in j["names"][:256]]
+        elif t == "range" and isinstance(j.get("max"), dict):
+            _state["range_in"] = {str(k)[:40]: float(v) for k, v in j["max"].items()
+                                  if isinstance(v, (int, float)) and math.isfinite(v)}
+            _state["cmds"].append("range")
+        elif t == "hello":
+            _info["device"] = "%s (perfil %s)" % (str(j.get("dev", ""))[:60], str(j.get("tier", ""))[:8])
+        elif t == "cmd" and j.get("c") in CMDS_OK:
+            _state["cmds"].append(j["c"])
 
     def _ws_send(self, payload, op):
         n = len(payload)
@@ -1611,14 +1713,14 @@ class Handler(BaseHTTPRequestHandler):
 
 # ------------------------------------------------------------------- red
 def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("10.255.255.255", 1))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
+        return s.getsockname()[0]
+    except OSError:
         return "127.0.0.1"
+    finally:
+        s.close()
 
 
 def find_openssl():
@@ -1668,14 +1770,16 @@ def make_cert(ip):
     cert, key, ipf = (os.path.join(d, "cert.pem"), os.path.join(d, "key.pem"),
                       os.path.join(d, "ip.txt"))
     if os.path.exists(cert) and os.path.exists(key) and os.path.exists(ipf):
-        if open(ipf).read() == ip:
-            return cert, key
+        with open(ipf) as fh:
+            if fh.read() == ip:
+                return cert, key
     try:
         make_cert_py(ip, cert, key)
-        open(ipf, "w").write(ip)
+        with open(ipf, "w") as fh:
+            fh.write(ip)
         return cert, key
-    except Exception:
-        pass
+    except Exception as e:      # sin la libreria cryptography: se intenta con OpenSSL
+        _net_log("certificado (python): %s" % type(e).__name__)
     exe = find_openssl()
     if not exe:
         return None
@@ -1685,11 +1789,52 @@ def make_cert(ip):
                     "-subj", "/CN=face-tracker",
                     "-addext", "subjectAltName=IP:%s,DNS:localhost" % ip],
                    check=True, capture_output=True, timeout=60, creationflags=flags)
-    open(ipf, "w").write(ip)
+    with open(ipf, "w") as fh:
+        fh.write(ip)
     return cert, key
 
 
+AUDIO_TMP_MAX = 500 * 1024 * 1024     # tope de audio temporal en disco
+AUDIO_TMP_AGE = 24 * 3600             # el audio temporal de sesiones anteriores se borra tras un dia
+
+
+def audio_tmp_dir():
+    d = os.path.join(tempfile.gettempdir(), "face_tracker_audio")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _rm(fp):
+    try:
+        os.remove(fp)
+    except OSError:
+        pass
+
+
+def _dir_size(d):
+    total = 0
+    try:
+        for e in os.scandir(d):
+            if e.is_file():
+                total += e.stat().st_size
+    except OSError:
+        pass
+    return total
+
+
+def purge_audio_tmp():
+    # Audio temporal viejo (de sesiones que se cerraron sin guardar): se borra al iniciar el servidor.
+    now = time.time()
+    try:
+        for e in os.scandir(audio_tmp_dir()):
+            if e.is_file() and now - e.stat().st_mtime > AUDIO_TMP_AGE:
+                _rm(e.path)
+    except OSError:
+        pass
+
+
 def start_servers():
+    purge_audio_tmp()
     ip = local_ip()
     _info["ip"] = ip
     s1 = QuietServer(("0.0.0.0", HTTP_PORT), Handler)
@@ -1725,7 +1870,21 @@ def stop_servers():
         try:
             s.shutdown()
             s.server_close()
-        except Exception:
+        except OSError as e:
+            _net_log("cerrar servidor: %s" % e)
+    # Tambien se cierran las conexiones abiertas: asi la pagina se entera de que el servidor se detuvo
+    # (y se reconecta sola cuando vuelva), en vez de seguir enviando a un servidor apagado.
+    with _conns_lock:
+        conns = list(_conns)
+        _conns.clear()
+    for c in conns:
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            c.close()
+        except OSError:
             pass
 
 
@@ -4521,7 +4680,10 @@ def _calib_step(latest):
     if _cal_acc["face"] and cnt:
         _calib["B"] = {k: v / cnt for k, v in _cal_acc["B"].items()}
     if _cal_acc["q"] is not None:
-        q = Quaternion(_cal_acc["q"].normalized())
+        # OJO: Vector.normalized() en 4D deja la 4a componente sin tocar (asi lo documenta mathutils);
+        # la media de rotaciones se normaliza como cuaternion.
+        q = Quaternion(tuple(_cal_acc["q"]))
+        q.normalize()
         _calib["R0"] = q.to_matrix()
         _calib["t0"] = _cal_acc["t"] / max(1, cnt)
     _cal_acc.update(B={}, q=None, t=None, cnt=0)
@@ -4733,13 +4895,21 @@ def poll():
         cdu = _rec.get("cd_until") or 0.0
         if cdu and time.time() >= cdu:
             begin_record()
-        aq = _state.get("audio_q")
-        if aq:
+        if _state.get("audio_q"):
+            with _state["lock"]:
+                aq, _state["audio_q"] = _state["audio_q"], []
             keep = []
-            for fp, ts, t_in in list(aq):
-                if not attach_audio(sc, fp, ts) and time.time() - t_in < 30.0:
+            for fp, ts, t_in in aq:
+                if attach_audio(sc, fp, ts):
+                    continue
+                if time.time() - t_in < 30.0:
                     keep.append((fp, ts, t_in))   # la toma aun no se horneo: se reintenta
-            _state["audio_q"] = keep
+                else:
+                    _rm(fp)                       # nadie lo reclamo: no se deja basura en disco
+                    _net_log("audio sin toma descartado")
+            if keep:
+                with _state["lock"]:
+                    _state["audio_q"] = keep + _state.get("audio_q", [])
         _state["mode"] = sc.fta.mode
         _state["use_hands"] = sc.fta.use_hands
         _state["stab"] = STAB.get(sc.fta.stability, STAB["HIGH"])[0]
@@ -4793,7 +4963,9 @@ def poll():
             _stats["measuring"] = True
     except Exception:
         _log_error()
-    return 1.0 / 120.0
+    # Sin datos (camara apagada o sin conexion) se consulta menos: Blender no gasta CPU en reposo.
+    idle = time.time() - _stats.get("last_rx", 0.0) > 1.0 and not _rec["on"] and not _rec.get("cd_until")
+    return 1.0 / 20.0 if idle else 1.0 / 120.0
 
 
 # ----------------------------------------------------------------- operadores
@@ -4805,11 +4977,20 @@ class FTA_OT_start(bpy.types.Operator):
         global _running
         if _running:
             return {"CANCELLED"}
+        _rec["cd_until"] = 0.0
         try:
             start_servers()
+        except OSError as e:
+            stop_servers()
+            if e.errno in (errno.EADDRINUSE, 10048, getattr(errno, "WSAEADDRINUSE", -1)):
+                self.report({"ERROR"}, "El puerto %d ya esta en uso: puede haber otro Blender con el servidor "
+                                       "encendido. Detenlo o cierralo e intenta de nuevo" % HTTP_PORT)
+            else:
+                self.report({"ERROR"}, "No se pudo iniciar el servidor: %s" % e)
+            return {"CANCELLED"}
         except Exception as e:
             stop_servers()
-            self.report({"ERROR"}, "No se pudo iniciar: %s" % e)
+            self.report({"ERROR"}, "No se pudo iniciar el servidor: %s" % e)
             return {"CANCELLED"}
         p = context.scene.fta
         obj, arm = find_target(p), get_armature(p)
@@ -4833,6 +5014,7 @@ class FTA_OT_stop(bpy.types.Operator):
         global _running
         if _rec["on"]:
             stop_record()
+        _rec["cd_until"] = 0.0      # una cuenta regresiva pendiente no debe grabar sola al reiniciar
         _running = False
         stop_servers()
         return {"FINISHED"}
@@ -5868,14 +6050,68 @@ def _on_load(_dummy=None):
         bpy.app.timers.register(poll, first_interval=0.1, persistent=True)
 
 
+_PROPS = (("Scene", "fta"), ("Object", "fta_rows"), ("Object", "fta_bones"), ("Scene", "fta_takes"),
+          ("Scene", "fta_take_idx"))
+
+
+def _purge_stale():
+    # Si un registro anterior fallo a medias, quedan clases y propiedades viejas registradas y Blender
+    # se niega a registrar de nuevo ("already registered"). Se limpian antes de empezar.
+    for owner, prop in _PROPS:
+        typ = getattr(bpy.types, owner)
+        if prop in typ.bl_rna.properties or hasattr(typ, prop):
+            try:
+                delattr(typ, prop)
+            except Exception:
+                pass
+    for c in reversed(classes):
+        for old in _registered_like(c):
+            try:
+                bpy.utils.unregister_class(old)
+            except Exception:
+                pass
+
+
+def _registered_like(c):
+    # Clases ya registradas con el mismo nombre (de este modulo o de una carga anterior del addon).
+    # Blender no expone los PropertyGroup en bpy.types, asi que se buscan por herencia.
+    out = []
+    for base in c.__bases__:
+        try:
+            subs = base.__subclasses__()
+        except TypeError:
+            continue
+        for sub in subs:
+            if sub.__name__ == c.__name__ and getattr(sub, "is_registered", False) and sub not in out:
+                out.append(sub)
+    return out
+
+
 def register():
-    for c in classes:
-        bpy.utils.register_class(c)
-    bpy.types.Scene.fta = PointerProperty(type=FTA_Props)
-    bpy.types.Object.fta_rows = CollectionProperty(type=FTA_KeyRow)
-    bpy.types.Object.fta_bones = CollectionProperty(type=FTA_MapItem)
-    bpy.types.Scene.fta_takes = CollectionProperty(type=FTA_Take)
-    bpy.types.Scene.fta_take_idx = IntProperty(default=-1)
+    _purge_stale()
+    done = []
+    try:
+        for c in classes:
+            bpy.utils.register_class(c)
+            done.append(c)
+        bpy.types.Scene.fta = PointerProperty(type=FTA_Props)
+        bpy.types.Object.fta_rows = CollectionProperty(type=FTA_KeyRow)
+        bpy.types.Object.fta_bones = CollectionProperty(type=FTA_MapItem)
+        bpy.types.Scene.fta_takes = CollectionProperty(type=FTA_Take)
+        bpy.types.Scene.fta_take_idx = IntProperty(default=-1)
+    except Exception:
+        # Registro atomico: si algo falla, se deshace todo y el addon se puede volver a activar.
+        for owner, prop in _PROPS:
+            try:
+                delattr(getattr(bpy.types, owner), prop)
+            except Exception:
+                pass
+        for c in reversed(done):
+            try:
+                bpy.utils.unregister_class(c)
+            except Exception:
+                pass
+        raise
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
     if _draw["handle"] is None and not bpy.app.background:
@@ -5884,21 +6120,40 @@ def register():
 
 def unregister():
     global _running
-    _running = False
+    # Una grabacion en curso se guarda como toma en vez de perderse.
+    if _rec.get("on") and _rec.get("samples"):
+        try:
+            stop_record()
+        except Exception:
+            _log_error()
     _rec["on"] = False
-    if bpy.app.timers.is_registered(poll):
-        bpy.app.timers.unregister(poll)
+    _rec["cd_until"] = 0.0
+    _state["review"] = False      # al reactivar, el directo no debe quedar en pausa sin motivo visible
+    _hold["on"] = False
+    _running = False
+    try:
+        if bpy.app.timers.is_registered(poll):
+            bpy.app.timers.unregister(poll)
+    except Exception:
+        pass
     stop_servers()
     for h in list(bpy.app.handlers.load_post):
         if getattr(h, "__name__", "") == "_on_load" and getattr(h, "__module__", "") == __name__:
             bpy.app.handlers.load_post.remove(h)
     if _draw["handle"] is not None:
-        bpy.types.SpaceView3D.draw_handler_remove(_draw["handle"], "WINDOW")
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(_draw["handle"], "WINDOW")
+        except Exception:
+            pass
         _draw["handle"] = None
+    # Cada paso por separado: si uno falla, los demas se desregistran igual.
+    for owner, prop in _PROPS:
+        try:
+            delattr(getattr(bpy.types, owner), prop)
+        except Exception:
+            pass
     for c in reversed(classes):
-        bpy.utils.unregister_class(c)
-    del bpy.types.Scene.fta
-    del bpy.types.Object.fta_rows
-    del bpy.types.Object.fta_bones
-    del bpy.types.Scene.fta_takes
-    del bpy.types.Scene.fta_take_idx
+        try:
+            bpy.utils.unregister_class(c)
+        except Exception:
+            pass

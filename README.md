@@ -9,7 +9,8 @@
 
 <p align="center">
   <img alt="Blender 4.0+" src="https://img.shields.io/badge/Blender-4.0%2B-E87D0D?logo=blender&logoColor=white">
-  <img alt="Versión 4.0.0" src="https://img.shields.io/badge/versi%C3%B3n-4.0.0-8b5cf6">
+  <img alt="Versión 4.1.0" src="https://img.shields.io/badge/versi%C3%B3n-4.1.0-8b5cf6">
+  <img alt="Pruebas 24 de 24" src="https://img.shields.io/badge/pruebas-24%2F24-22c55e">
   <img alt="MediaPipe" src="https://img.shields.io/badge/MediaPipe-Tasks%20Vision-0097A7">
   <img alt="Probado en Blender 5.1" src="https://img.shields.io/badge/probado%20en-Blender%205.1-E87D0D">
   <img alt="Licencia GPL-3.0" src="https://img.shields.io/badge/licencia-GPL--3.0-blue">
@@ -185,8 +186,33 @@ Nació de un problema real: animar a mano las expresiones de mis modelos tomaba 
 | Un gesto se ve exagerado o débil | Haz **Calibrar expresiones** o ajusta la fuerza en **Ajuste fino** |
 | El personaje no se mueve | Puede estar en **Pose T** (pulsa Reanudar) o revisando una toma (pulsa **Directo**) |
 | El personaje recorre una distancia rara al caminar | Ajusta el **campo de visión** de tu cámara (webcam 60–70°, celular 70–80°) |
+| "El puerto 8765 ya está en uso" | Hay otro Blender con el servidor encendido: detenlo o ciérralo e intenta de nuevo |
+
+## Pruebas
+
+El repositorio incluye una batería de pruebas que carga el addon en un Blender real sin interfaz, enciende el servidor y le habla como lo hace la página:
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/pip install bpy==5.1.2
+.venv/bin/python tests/test_stability.py face_tracker_alex.py
+```
+
+Cubre los errores corregidos en la 4.1 (conexiones, datos inválidos, registro, grabación, audio), las funciones principales (cara, cuerpo, tomas, exportación, perfiles, paneles) y una prueba de estrés de 3 000 cuadros. La auditoría completa y la hoja de ruta están en [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md).
 
 ## Novedades
+
+Historial completo en [CHANGELOG.md](CHANGELOG.md).
+
+### 4.1.0 — estabilidad
+- La calibración ya no hace saltar el cuello cuando calibras con la cabeza un poco girada.
+- Un mensaje dañado ya no corta la conexión; los valores NaN o infinitos nunca llegan al personaje.
+- Desactivar el addon mientras grabas guarda la toma en vez de perderla.
+- Detener el servidor cierra las conexiones y cancela la cuenta regresiva pendiente.
+- El addon siempre se puede volver a activar, aunque una carga anterior haya fallado.
+- El audio temporal se limpia solo y tiene un tope de 500 MB.
+- Mensaje claro cuando el puerto está ocupado; en Windows, dos Blender ya no pueden compartir el puerto.
+- Menos uso de CPU cuando no llegan datos.
 
 ### 4.0.0
 - Tomas con cuenta regresiva, acciones separadas y lista de tomas.
